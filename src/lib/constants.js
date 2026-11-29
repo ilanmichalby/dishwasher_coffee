@@ -15,3 +15,9 @@ export const APPLIANCE_NAMES = {
   [APPLIANCE_IDS.meaty]: 'מדיח בשרי',
   [APPLIANCE_IDS.coffee]: 'מכונת קפה',
 };
+
+// A button press powers the appliance ON and does nothing else. It is not a
+// Home Connect program key — the queue must recognise it explicitly, because
+// the program-start path's "unknown program" fallback would otherwise pick
+// Eco50 and run a full wash.
+export const DISHWASHER_POWER_ON = 'dishwasher.power_on';

@@ -1,10 +1,10 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin as supabase } from '@/lib/supabase-admin';
-import { getDishwashers, startDishwasherProgram, setDishwasherPowerState, getAvailablePrograms, getDishwasherStatus } from '@/lib/bosch';
+import { getDishwashers, startDishwasherProgram, setDishwasherPowerState, getAvailablePrograms, getDishwasherStatus, powerOnDishwasher } from '@/lib/bosch';
 import { triggerFingerbot, isPlugConfigured, cycleCoffeePlug, ensureCoffeePlugOn } from '@/lib/tuya';
 import { pressBot } from '@/lib/switchbot';
 import { scheduleWebhook } from '@/lib/qstash';
-import { APPLIANCE_NAMES, COFFEE_ID } from '@/lib/constants';
+import { APPLIANCE_NAMES, COFFEE_ID, DISHWASHER_POWER_ON } from '@/lib/constants';
 import { Receiver } from "@upstash/qstash";
 
 const receiver = new Receiver({
@@ -365,6 +365,24 @@ async function handleRequest(request) {
             await logScheduleEvent(schedule.id, 'coffee.power_off.success');
             // fall through to mark completed
           }
+
+        } else if (schedule.program_key === DISHWASHER_POWER_ON) {
+          // Safety net only. /api/button powers the appliance on inline and
+          // resolves the row itself; one reaches here only if that request died
+          // mid-flight and the stuck-row cleanup released it.
+          //
+          // This branch MUST exist. `dishwasher.power_on` is not a Bosch program
+          // key, so without it the row falls into the program-start path below,
+          // whose "unknown program" fallback picks Eco50 or simply the first
+          // available program — turning a press of a power button into a full
+          // wash cycle nobody asked for.
+          console.log(`Powering on ${dishwasherName} (no program)...`);
+          const outcome = await powerOnDishwasher(targetHaId);
+          await logScheduleEvent(schedule.id, 'dishwasher.power_on.success', {
+            appliance_id: targetHaId,
+            verified: outcome.verified,
+            source: 'queue_recovery',
+          });
 
         } else {
           console.log(`Starting Bosch program for ${dishwasherName}...`);
