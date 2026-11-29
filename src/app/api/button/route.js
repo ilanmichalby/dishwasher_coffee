@@ -3,7 +3,8 @@ import crypto from 'crypto';
 import { supabaseAdmin as supabase } from '@/lib/supabase-admin';
 import { scheduleWebhook } from '@/lib/qstash';
 import { checkScheduleConflict } from '@/lib/schedule-conflict';
-import { APPLIANCE_IDS, APPLIANCE_NAMES, COFFEE_ID } from '@/lib/constants';
+import { APPLIANCE_IDS, APPLIANCE_NAMES, COFFEE_ID, DISHWASHER_POWER_ON } from '@/lib/constants';
+import { getDishwasherPowerState, powerOnDishwasher } from '@/lib/bosch';
 
 /**
  * Physical button endpoint.
@@ -13,13 +14,18 @@ import { APPLIANCE_IDS, APPLIANCE_NAMES, COFFEE_ID } from '@/lib/constants';
  *
  *   GET /api/button?key=<BUTTON_SECRET>&device=milky
  *
- * and this route does ONE thing: drop a row into `schedules` dated now. Every
- * hard part — power-on, waiting for Remote Start, door checks, retries, the
- * event log, the dashboard — already exists in /api/process-queue and runs
- * unchanged. That is the whole point: the old button path (Tuya cloud ->
- * Google Home routine -> smart plug -> state-change trigger) was four clouds in
- * series with no retry and no log, so a single missed hop meant nothing
- * happened and nothing said so.
+ * A press POWERS THE APPLIANCE ON. It never starts a wash. The button stands in
+ * for a worn-out power button, so a child leaning on it ten times must cost ten
+ * power-on commands and nothing else — not ten wash cycles.
+ *
+ * For a dishwasher the power-on runs inline and the answer is the real outcome:
+ * the person is standing at the machine, so a truthful red light now beats a
+ * green one and a retry ten minutes later. The coffee machine keeps its queued
+ * multi-step sequence, which cannot be done inline.
+ *
+ * This replaces a path that ran Tuya cloud -> Google Home routine -> smart plug
+ * -> state-change trigger: four clouds in series with no retry and no log, so a
+ * single missed hop meant nothing happened and nothing said so.
  *
  * GET on purpose: battery buttons can only be configured with a URL, not with
  * a method and a JSON body. POST is accepted too for callers that can do it.
@@ -28,8 +34,6 @@ import { APPLIANCE_IDS, APPLIANCE_NAMES, COFFEE_ID } from '@/lib/constants';
  * config is needed here (and `export const dynamic` is removed entirely once
  * Cache Components is enabled — don't add it back).
  */
-
-const DEFAULT_DISHWASHER_PROGRAM = 'Dishcare.Dishwasher.Program.Quick65';
 
 /** Constant-time compare of two secrets of any length. */
 function secretMatches(given, expected) {
@@ -89,9 +93,31 @@ async function handle(request) {
   const isCoffee = applianceId === COFFEE_ID;
   const programKey = isCoffee
     ? (params.get('mode') === 'brew_only' ? 'coffee.brew_only' : 'coffee.full')
-    : (params.get('program') || DEFAULT_DISHWASHER_PROGRAM);
+    : DISHWASHER_POWER_ON;
 
   const now = new Date().toISOString();
+
+  // A dishwasher press is answered here and now. Before anything is written:
+  // is it already on? Repeated presses are the expected case, not the edge
+  // case, and each one must not leave a row behind. A state that cannot be
+  // read is not "off" — fall through and let the command decide.
+  if (!isCoffee) {
+    let state = null;
+    try {
+      state = await getDishwasherPowerState(applianceId);
+    } catch (err) {
+      console.warn('Could not read power state before the press:', err?.message || err);
+    }
+
+    if (state === 'BSH.Common.EnumType.PowerState.On') {
+      return NextResponse.json({
+        ok: true,
+        already_on: true,
+        appliance: applianceName,
+        message: `${applianceName} כבר דלוק.`,
+      });
+    }
+  }
 
   // 3. A double press must not start two runs. Answer 200 anyway: on a button
   // with a status LED, a non-2xx reads as "it didn't work" and invites a third
@@ -102,9 +128,10 @@ async function handle(request) {
     return NextResponse.json({ ok: true, duplicate: true, appliance: applianceName, message: conflict });
   }
 
-  // 4. Enqueue. `options.source` marks the row as button-initiated; the queue
-  // gives those a short retry window (see BUTTON_MAX_RETRIES in
-  // /api/process-queue) instead of the 8 hours a Shabbat schedule gets.
+  // 4. Write the row first, so the press is visible in the dashboard whatever
+  // happens next. `options.source` marks it button-initiated; if it ever does
+  // reach the queue it gets a short retry window (BUTTON_MAX_RETRIES) rather
+  // than the 8 hours a Shabbat schedule gets.
   const { data: schedule, error: dbError } = await supabase
     .from('schedules')
     .insert([{
@@ -133,9 +160,57 @@ async function handle(request) {
     },
   }]);
 
-  // 5. Kick the queue now. QStash with no delay is the fast path (~1s); if it
-  // is down, the row is already 'pending' at a past time, so the 5-minute
-  // cron-job.org sweep picks it up. Never fail the press over this.
+  // 5. Dishwasher: do it now and report what actually happened. The row is
+  // resolved either way, so the queue never sees it — except if this request
+  // dies between here and the update, which is what the DISHWASHER_POWER_ON
+  // branch in /api/process-queue exists to catch.
+  //
+  // No retry on failure. Powering on is instant and idempotent, and the person
+  // is standing at the machine: pressing again is better feedback than a
+  // background attempt ten minutes later that nobody is expecting.
+  if (!isCoffee) {
+    try {
+      const outcome = await powerOnDishwasher(applianceId);
+      await supabase.from('schedules').update({ status: 'completed', last_error: null }).eq('id', schedule.id);
+      await supabase.from('schedule_events').insert([{
+        schedule_id: schedule.id,
+        event_type: 'dishwasher.power_on.success',
+        details: { appliance_id: applianceId, verified: outcome.verified },
+      }]);
+
+      return NextResponse.json({
+        ok: true,
+        id: schedule.id,
+        appliance: applianceName,
+        verified: outcome.verified,
+        message: `${applianceName} נדלק.`,
+      });
+    } catch (err) {
+      const errorType = err?.errorType || 'POWER_ON_FAILED';
+      const message = err?.message || String(err);
+      console.error(`Button power-on failed for ${applianceName} [${errorType}]:`, message);
+
+      await supabase
+        .from('schedules')
+        .update({ status: 'failed', last_error: `[${new Date().toISOString()}] [${errorType}] ${message}` })
+        .eq('id', schedule.id);
+      await supabase.from('schedule_events').insert([{
+        schedule_id: schedule.id,
+        event_type: 'schedule.failed',
+        details: { error_type: errorType, message },
+      }]);
+
+      return NextResponse.json(
+        { ok: false, id: schedule.id, appliance: applianceName, error_type: errorType, error: message },
+        { status: 502 }
+      );
+    }
+  }
+
+  // 6. Coffee: a three-step sequence that cannot run inline. Hand it to the
+  // queue. QStash with no delay is the fast path (~1s); if it is down, the row
+  // is already 'pending' at a past time, so the 5-minute cron-job.org sweep
+  // picks it up. Never fail the press over this.
   const protocol = process.env.NODE_ENV === 'development' ? 'http' : 'https';
   const webhookUrl = `${protocol}://${request.headers.get('host')}/api/process-queue`;
 

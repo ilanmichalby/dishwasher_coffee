@@ -325,7 +325,7 @@ export default function SmartHomeDashboard() {
     events: scheduleEvents
       .filter(e => e.schedule_id === s.id)
       .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()),
-    program: s.program_key === 'coffee.full' ? 'קפה (מלא)' : s.program_key === 'coffee.brew_only' ? 'קפה (הכנה בלבד)' : s.program_key.split('.').pop(),
+    program: s.program_key === 'coffee.full' ? 'קפה (מלא)' : s.program_key === 'coffee.brew_only' ? 'קפה (הכנה בלבד)' : s.program_key === 'dishwasher.power_on' ? 'הדלקה' : s.program_key.split('.').pop(),
     program_key: s.program_key,
     isShabbat: (() => {
       const d = new Date(s.scheduled_time);
@@ -343,7 +343,7 @@ export default function SmartHomeDashboard() {
       id: s.id,
       appliance_id: s.appliance_id,
       applianceName: APPLIANCE_NAMES[s.appliance_id] || 'מכשיר',
-      action: s.program_key?.split('.').pop() || 'הפעלה',
+      action: s.program_key === 'dishwasher.power_on' ? 'הדלקה' : s.program_key?.split('.').pop() || 'הפעלה',
       success: s.status === 'completed',
       status: s.status,
       program_key: s.program_key,

@@ -213,6 +213,59 @@ export async function setDishwasherPowerState(haId, isOn) {
 }
 
 /**
+ * Reads the appliance's PowerState setting. Returns the raw enum value, or
+ * null when it cannot be read — unlike /status, PowerState is a *setting*.
+ */
+export async function getDishwasherPowerState(haId) {
+  const token = await getValidAccessToken();
+
+  const response = await fetch(`${API_URL}/api/homeappliances/${haId}/settings/BSH.Common.Setting.PowerState`, {
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'Accept': 'application/vnd.bsh.sdk.v1+json'
+    }
+  });
+
+  if (!response.ok) return null;
+
+  const data = await response.json().catch(() => null);
+  return data?.data?.value ?? null;
+}
+
+/**
+ * Powers the appliance on, then READS THE SETTING BACK to confirm it.
+ *
+ * The read-back is the point. `setDishwasherPowerState` reports success on a
+ * 409, which is right when the appliance is already on — but 409 is also what
+ * Home Connect answers when an appliance will not be switched on remotely at
+ * all. Without the verification, "the power button doesn't work" would look
+ * like a green success in the log, which is exactly the complaint this whole
+ * feature exists to fix.
+ *
+ * Throws with errorType POWER_ON_NOT_CONFIRMED when the appliance still reports
+ * itself off. A status that cannot be read is NOT treated as failure: the
+ * command was accepted, and inventing a failure would be as misleading as
+ * inventing a success.
+ */
+export async function powerOnDishwasher(haId) {
+  await setDishwasherPowerState(haId, true);
+  await sleep(2000);
+
+  const state = await getDishwasherPowerState(haId);
+  if (state === null) {
+    return { on: true, verified: false };
+  }
+
+  if (state !== 'BSH.Common.EnumType.PowerState.On') {
+    const err = new Error('המכשיר קיבל את פקודת ההדלקה אך עדיין מדווח שהוא כבוי. ייתכן שהדגם הזה לא נדלק מרחוק.');
+    err.errorType = 'POWER_ON_NOT_CONFIRMED';
+    throw err;
+  }
+
+  return { on: true, verified: true };
+}
+
+/**
  * Stops the currently active program on the dishwasher
  */
 export async function stopDishwasherProgram(haId) {
