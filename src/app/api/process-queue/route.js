@@ -4,7 +4,7 @@ import { getDishwashers, startDishwasherProgram, setDishwasherPowerState, getAva
 import { triggerFingerbot, isPlugConfigured, cycleCoffeePlug, ensureCoffeePlugOn } from '@/lib/tuya';
 import { pressBot } from '@/lib/switchbot';
 import { scheduleWebhook } from '@/lib/qstash';
-import { APPLIANCE_NAMES } from '@/lib/constants';
+import { APPLIANCE_NAMES, COFFEE_ID } from '@/lib/constants';
 import { Receiver } from "@upstash/qstash";
 
 const receiver = new Receiver({
@@ -14,7 +14,6 @@ const receiver = new Receiver({
 
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-const COFFEE_ID = '9103117a-3163-4aa6-a4fb-b0a50acf832a';
 // Retries every 10 minutes for up to 8 hours (see DISHWASHER_RETRY_INTERVAL_MS).
 const DISHWASHER_MAX_RETRIES = 48; // overridable via DISHWASHER_MAX_RETRIES (see below)
 const COFFEE_MAX_RETRIES = 20;
@@ -47,6 +46,12 @@ const REMOTE_START_WAIT_MS = envNumber('REMOTE_START_WAIT_MS', 45000);
 const REMOTE_START_MAX_WAITS = envNumber('REMOTE_START_MAX_WAITS', 20);
 const NO_PROGRAMS_WAIT_MS = envNumber('NO_PROGRAMS_WAIT_MS', 30000);
 const NO_PROGRAMS_MAX_WAITS = envNumber('NO_PROGRAMS_MAX_WAITS', 20);
+// A row created by the physical button (/api/button) is a person standing in
+// the kitchen, not an unattended Shabbat schedule. Retrying it for eight hours
+// means a dishwasher that refused at 19:00 because the door was open quietly
+// starts at 02:00 once someone closes it. Two attempts (~15 min) is the whole
+// window in which a retry is still what the press meant.
+const BUTTON_RETRY_BUDGET = envNumber('BUTTON_MAX_RETRIES', 2);
 
 async function logScheduleEvent(scheduleId, eventType, details = {}) {
   const { error } = await supabase
@@ -500,9 +505,16 @@ async function handleRequest(request) {
               }
             }
 
-            // 5. Start program
+            // 5. Start program.
+            // `options` also carries row metadata (e.g. {source:'button'}), so
+            // only real Home Connect option keys may be forwarded — every one
+            // of those is dotted (BSH.Common.Option.*, Dishcare.Dishwasher.Option.*)
+            // and an unknown key makes the whole request 400.
+            const programOptions = Object.fromEntries(
+              Object.entries(schedule.options || {}).filter(([key]) => key.includes('.'))
+            );
             console.log(`Step 4: Starting program ${finalProgramKey}...`);
-            await startDishwasherProgram(targetHaId, finalProgramKey, schedule.options || {});
+            await startDishwasherProgram(targetHaId, finalProgramKey, programOptions);
           }
         }
 
@@ -531,7 +543,10 @@ async function handleRequest(request) {
 
           const newRetryCount = schedule.retry_count + 1;
           const isCoffee = schedule.appliance_id === COFFEE_ID;
-          const maxRetries = isCoffee ? COFFEE_MAX_RETRIES : DISHWASHER_RETRY_BUDGET;
+          const isButton = schedule.options?.source === 'button';
+          const maxRetries = isCoffee
+            ? COFFEE_MAX_RETRIES
+            : (isButton ? BUTTON_RETRY_BUDGET : DISHWASHER_RETRY_BUDGET);
           // Door open / device offline are recoverable — someone may close the
           // door or the connection may return — so every dishwasher failure gets
           // the full retry budget before being marked failed.
